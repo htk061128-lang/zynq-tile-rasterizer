@@ -8,12 +8,12 @@ CPU는 프레임 렌더링을 시작하기 전 또는 시스템 초기화 시, G
 
 | 오프셋 (Offset) | 레지스터 이름 | R/W | 용도 및 설명 |
 | :--- | :--- | :---: | :--- |
-| `0x00` | **`REG_CTRL_STATUS`** | R/W | **GPU 제어 및 상태 확인**<br>• `[0]`: GPU Enable / Start<br>• `[1]`: Soft Reset (파이프라인 초기화)<br>• `[31]`: Busy Flag (1=GPU 렌더링 중, 0=렌더링 완료 및 대기 중) |
+| `0x00` | **`REG_CTRL_STATUS`** | R/W | **GPU 제어 및 상태 확인**<br>• `[0]`: Soft Reset (파이프라인 초기화)<br>• `[31]`: Busy Flag (1=GPU 렌더링 중, 0=렌더링 완료 및 대기 중) |
 | `0x04` | **`REG_FRAMEBUFFER_BASE`** | W | **최종 화면 버퍼 주소**<br>타일 렌더링(HP Write)이 끝난 컬러 데이터가 저장될 DDR3 시작 주소. CPU는 디스플레이 컨트롤러에게는 핑퐁버퍼의 반대쪽 주소를 동시에 전달하며, 핑퐁 버퍼링을 위해 매 프레임 번갈아 입력됩니다. |
 | `0x08` | **`REG_SUBMESH_BASE`** | W | **서브메쉬 메모리 풀 베이스 주소**<br>서브메쉬 데이터 블록(1KB)들이 위치한 DDR3 메모리 영역의 시작 주소입니다.<br>• `실제 물리 주소 = REG_SUBMESH_BASE + (Submesh_Idx << 10)` |
 | `0x0C` | **`REG_TEXTURE_BASE`** | W | **텍스처 메모리 풀 베이스 주소**<br>텍스처 데이터 블록들이 위치한 DDR3 메모리 영역의 시작 주소입니다.<br>• `실제 물리 주소 = REG_TEXTURE_BASE + (Texture_Idx << 11)` (2KB 단위 오프셋 적용) |
 | `0x10` | **`REG_CMD_BUFFER_BASE`** | W | **현재 프레임 커맨드 버퍼 주소**<br>CPU가 프레임별 렌더링 패킷(`OBJECT_TABLE`, `SUBMESH_DRAW`, `FRAME_END` 등) 기록을 완료한 핑퐁 버퍼의 베이스 주소를 입력합니다. (CPU가 내부적으로 핑퐁버퍼 방식으로 패킷을 DDR3에 기록하고 FPGA에게는 그냥 베이스 주소와 트리거만 줍니다) |
-| `0x14` | **`REG_CMD_TRIGGER`** | W | **렌더링 시작 트리거 (Doorbell)**<br>CPU가 이 레지스터에 임의의 값을 업데이트(Write)하는 순간이 Command Fetcher DMA의 **Trigger**로 작용하여 패킷 인출을 시작합니다. (단 절대 REG_CTRL_STATUS의 Busy Flag = 1일떄 트리거를 주어서는 안됩니다) |
+| `0x14` | **`REG_CMD_TRIGGER`** | W | **렌더링 시작 트리거 (Doorbell)**<br>CPU가 이 레지스터의 0번 비트에 1을 쓰는 순간이 Command Fetcher DMA의 **Trigger**로 작용하여 패킷 인출을 시작합니다. (단 절대 REG_CTRL_STATUS의 Busy Flag = 1일떄 트리거를 주어서는 안됩니다) |
 | `0x18` | **`REG_CURRENT_CMD_ADDR`** | R | **현재 읽고 있는 커맨드 주소 (Read Pointer)**<br>FPGA 내부의 Command Fetcher가 커맨드를 어디까지 읽고 파이프라인에 투입했는지 CPU가 확인할 수 있는 읽기 전용 상태 포인터(절대 주소)입니다. 디버깅 시 뻗은 위치를 추적할 때 사용됩니다. |
 
 ## 1. 고정소수점 연산 데이터패스 및 비트 규격
@@ -49,9 +49,9 @@ CPU는 프레임 렌더링을 시작하기 전 또는 시스템 초기화 시, G
 | Opcode (2비트) | 패킷 이름 | 패킷 길이 | 설명 |
 | :---: | :--- | :---: | :--- |
 | 2'b00 | TILE_CONTROL | 1 워드 (4B) | 타일 인덱스 전송 |
-| 2'b01 | OBJECT_TABLE | 10 워드 (40B) | 오브젝트 변환 행렬 및 텍스처/속성 테이블 등록 |
-| 2'b10 | SUBMESH_DRAW | 5 워드 (20B) | 서브메쉬 패킷 주소 전송 |
-| 2'b11 | FRAME_END | - | 커맨드 버퍼의 가장 마지막에 위치하며, 현재 프레임의 렌더링 명령이 모두 끝났음을 알림. |
+| 2'b01 | OBJECT_TABLE | 9 워드 (40B) | 오브젝트 변환 행렬 및 텍스처/속성 테이블 등록 |
+| 2'b10 | SUBMESH_DRAW | 1 워드 (20B) | 서브메쉬 패킷 주소 전송 |
+| 2'b11 | FRAME_END | 1 워드 | 커맨드 버퍼의 가장 마지막에 위치하며, 현재 프레임의 렌더링 명령이 모두 끝났음을 알림. |
 
 ---
 
