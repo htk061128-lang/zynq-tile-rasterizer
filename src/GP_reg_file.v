@@ -1,4 +1,4 @@
-module GP_reg_file (
+module GP_reg_file ( //
     input  wire        clk,
     input  wire        reset,
 

@@ -2,12 +2,6 @@ module HP_submesh_reader (
     input wire clk,
     input wire reset,
 
-    // [제어 인터페이스] CPU가 레지스터를 통해 시작 주소를 알려줌
-    input wire [31:0] submesh_base_addr, // 서브메쉬가 저장된 DDR3 시작 주소
-    input wire        start_read,        // 1 펄스가 들어오면 읽기 시작
-    output reg        read_done,         // 1KB(1패킷) 읽기 완료
-
-
     // [AXI4 HP 포트 연결부] (Read Only, 나머지 쓰기 채널등은 사용하지 않음.)
     // AR (Address Read) 채널: DDR3에 주소를 던지는 채널
     output reg [31:0] axi_ar_addr,   // 읽기 시작 주소
@@ -25,7 +19,7 @@ module HP_submesh_reader (
 
 
     // [내부 FIFO 연결부] (vtx_stream_fifo 등 뒷단 파이프라인으로 연결)
-    output wire [63:0] fifo_wdata,
+    output wire [48:0] fifo_wdata,
     output wire        fifo_wvalid,
     input  wire        fifo_wready // vtx_stream_fifo가 꽉 찼으면 0이 됨
 );
