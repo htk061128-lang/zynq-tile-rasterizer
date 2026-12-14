@@ -38,6 +38,10 @@ module HP_command_reader (
     output reg [31:0] obj_RAM_T_y,
     output reg [31:0] obj_RAM_T_z,
     output reg obj_RAM_T_vld, //ena가 들어오고 세번째 클럭에 1로 설정됨.
+    output reg [17:0] obj_RAM_texture_id,
+    output reg obj_RAM_texture_id_vld,
+    output reg [3:0] obj_RAM_T_log2,
+    output reg obj_RAM_T_log2_vld,
 
 
 
@@ -146,10 +150,10 @@ generic_bram #(
     .dout_b      (cmd_bram_dout_b)                         
 );
 
-//BRAM 인터페이스 ----------------------------------------------
+//BRAM 인터페이스, 2클럭 고정지연 ----------------------------------------------
 reg obj_bram0_wen_a;
 reg [8:0] obj_bram0_ad_a;
-reg [71:0] obj_bram0_din_a;
+wire [71:0] obj_bram0_din_a = (obj_bram0_sel_comb == 0) ? obj_bram0_offset0_comb : obj_bram0_offset1_comb;
 
 reg obj_bram0_ren_b;
 reg [8:0] obj_bram0_ad_b;
@@ -158,7 +162,7 @@ wire [71:0] obj_bram0_dout_b;
 
 reg obj_bram1_wen_a;
 reg [8:0] obj_bram1_ad_a;
-reg [71:0] obj_bram1_din_a;
+wire [71:0] obj_bram1_din_a = (obj_bram1_sel_comb == 0) ? obj_bram1_offset0_comb : obj_bram1_offset1_comb;;
 
 reg obj_bram1_ren_b;
 reg [8:0] obj_bram1_ad_b;
@@ -166,28 +170,64 @@ wire [71:0] obj_bram1_dout_b;
 
 
 reg cmd_bram_wen_a;
-reg [8:0] cmd_bram_ad_a;
-reg [63:0] cmd_bram_din_a;
+wire [8:0] cmd_bram_ad_a = {cmd_buffer_wr_ptr_ff[1:0], cmd_buffer_wr_counter128_ff[6:0]};
+wire [63:0] cmd_bram_din_a = cmd_tem64_ff;
 
 reg cmd_bram_ren_b;
-reg [8:0] cmd_bram_ad_b;
+wire [8:0] cmd_bram_ad_b = {cmd_buffer_rd_ptr_ff[1:0], cmd_buffer_rd_counter128_ff[6:0]};
 wire [63:0] cmd_bram_dout_b;
 //--------------------------------------------------------------
+
+//OBJECT BRAM 정리. 
+//BRAM0
+//0번: [71:64]: M22[7:0], [63:48]: M20, [47:32]: M02, [31:16]: M01, [15:0]: M00
+//1번: [71:68]: reserved, [67:64]: T_log2(4비트), [63:32]: T_y, [31:0]: T_x
+//BRAM1
+//0번: [71:64]: M22[15:8], [63:48]: M21, [47:32]: M12, [31:16]: M11, [15:0]: M10
+//1번: [71:50]: reserved, [49:32]: Texture_id(18비트), [31:0]: T_z
 
 
 reg [31:0] cmd_base_ff;
 
-//cmd_start_pulse가 들어와서 command 패킷을 읽기 시작하면 처음에는 최대 256개의 오브젝트 행렬 패킷이 들어옴.
+//cmd_start_pulse가 들어와서 command 패킷을 읽기 시작하면 처음에는 반드시 256개의 오브젝트 행렬 패킷이 들어옴.
 //이것들은 64비트 beat단위로 빠르게 읽고, 이후의 나오는 1word짜리 패킷들은 32비트 단위로 쪼개서 읽는 방식으로 구현할 예정임.
-reg [15:0] obj_M_tem_array[8:0]; //M은 3개의 64비트 beat이 도착해야 완성됨. 최소 3클럭 소요
-reg obj_M_tem_vld;
-reg [31:0] obj_T_tem_array[2:0]; //T는 2개의 64비트 beat이 도착해야 완성됨. 최소 2클럭 소요
-reg obj_T_tem_vld;
+reg [15:0] obj_M_tem_array[8:0]; //M은 3개의 64비트 beat이 도착해야 완성됨. 최소 3클럭 소요, {M22, M21, M20, M12, M11, M10, M02, M01, M00}
+reg obj_M_tem_vld_ff;
+reg [31:0] obj_T_tem_array[2:0]; //T는 2개의 64비트 beat이 도착해야 완성됨. 최소 2클럭 소요, {T_z, T_y, T_x}
+reg obj_T_tem_vld_ff;
+reg [17:0] obj_texture_id_tem_ff;
+reg obj_texture_id_tem_vld_ff;
+reg [3:0] obj_T_log2_tem_ff;
+reg obj_T_log2_tem_vld_ff;
 
+wire obj_bram0_sel_comb; //0이면 obj_bram0_offset0_comb, 1이면 obj_bram0_offset1_comb
+wire obj_bram1_sel_comb; //0이면 obj_bram1_offset0_comb, 1이면 obj_bram1_offset1_comb
 
+wire [71:0] obj_bram0_offset0_comb = {obj_M_tem_array[8][7:0], obj_M_tem_array[6], obj_M_tem_array[2], obj_M_tem_array[1], obj_M_tem_array[0]};
+wire [71:0] obj_bram0_offset1_comb = {4'b0, obj_T_log2_tem_ff[3:0], obj_T_tem_array[1], obj_T_tem_array[0]};
+wire [71:0] obj_bram1_offset0_comb = {obj_M_tem_array[8][15:8], obj_M_tem_array[7], obj_M_tem_array[5], obj_M_tem_array[4], obj_M_tem_array[3]};
+wire [71:0] obj_bram1_offset1_comb = {22'b0, obj_texture_id_tem_ff[17:0], obj_T_tem_array[2]};
 
+reg [63:0] cmd_tem64_ff; //R채널에서 들어오는 64비트 Command 데이터를 일시적으로 저장함. 파이프라인 레지스터 느낌? cmd_bram_din_a에 바로 연결됨.
+reg cmd_tem64_vld_ff;
+
+//일단 command를 1KiB씩 burst로 읽어올 예정(64비트씩 128번), 그리고 cmd버퍼는 BRAM 1개고 4KiB이므로 4번의 버스트를 담아올 수 있음.
+//obj버퍼는 BRAM 2개고 최대 256개의 오브젝트 패킷을 저장함. 오브젝트 등록 패킷 하나당 5beat이기 떄문에 총 256 * 5 beat이고, 128beat씩 버스트로 읽어오기 떄문에
+//처음의 10번의 burst는 obj버퍼에 저장하고 이후의 데이터들은 cmd버퍼에 저장하는식으로 단순화하면 됨.
+reg [3:0] ar_counter_ff; //처음 10번의 AR채널 요청 카운팅.
+reg ar_obj_flag_ff; //오브젝트 테이블 전부 등록 완료시 1로 설정됨. 
+
+//cmd 버퍼는 4KiB의 BRAM을 1KiB씩 4등분하고, 각각의 1KiB블록이 모두 소진되면 AR채널로 요청을 하는 방식으로 단순화 할 생각임.
+reg [2:0] cmd_buffer_wr_ptr_ff; //[1:0] 부분이 1KiB 크기의 4개의 블럭중 하나를 가르킴.
+reg [2:0] cmd_buffer_rd_ptr_ff;
+reg [6:0] cmd_buffer_wr_counter128_ff; //128개의 beat가 오면 하나씩 증가시키면서 cmd buffer에 저장함.
+reg [6:0] cmd_buffer_rd_counter128_ff; //128개의 beat를 외부에서 읽을때마다 하나씩 증가시킴.
+wire cmd_buffer_empty = (cmd_buffer_rd_ptr_ff == cmd_buffer_wr_ptr_ff); //1: 버퍼가 비어있음, 0: 버퍼가 비어있지 않음
+wire cmd_buffer_full  = (cmd_buffer_rd_ptr_ff[2] != cmd_buffer_wr_ptr_ff[2]) && (cmd_buffer_rd_ptr_ff[1:0] == cmd_buffer_wr_ptr_ff[1:0]); //1: 버퍼가 가득 참, 0: 버퍼가 가득 차있지 않음.
 
 reg [3:0] state_ff, next_state_comb;
+reg [3:0] ar_state_ff, next_ar_state_comb;
+reg [3:0] r_state_ff, next_r_state_comb;
 parameter IDLE = 0, START = 1;
 
 always @(*) begin
@@ -214,7 +254,7 @@ always @(posedge clk) begin
         cmd_base_ff <= 0;
     end
     else begin
-        if(cmd_start_pulse) begin
+        if(cmd_start_pulse && (state_ff == IDLE)) begin
             cmd_base_ff <= reg_cmd_base; //cmd_base_ff를 주어진 값으로 초기화 함.
         end
     end
