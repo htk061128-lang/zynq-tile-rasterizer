@@ -57,6 +57,452 @@ module HP_command_reader (
 
 );
 
+parameter IDLE = 0;
+parameter OBJ_AR_REQ = 1, CMD_AR_REQ = 2, AR_DRAIN = 3;
+parameter OBJ_PACKET_PUSH = 1, CMD_PACKET_PUSH = 2, R_DRAIN = 3;
+
+//OBJECT BRAM 정리. 
+//BRAM0
+//0번: [71:68]: reserved, [67:64]: T_log2(4비트), [63:32]: T_y, [31:0]: T_x
+//1번: [71:64]: M22[7:0], [63:48]: M20, [47:32]: M02, [31:16]: M01, [15:0]: M00
+//BRAM1
+//0번: [71:50]: reserved, [49:32]: Texture_id(18비트), [31:0]: T_z
+//1번: [71:64]: M22[15:8], [63:48]: M21, [47:32]: M12, [31:16]: M11, [15:0]: M10
+
+reg [3:0] ar_state_ff, next_ar_state_comb;
+reg [3:0] r_state_ff, next_r_state_comb;
+
+reg [31:0] cmd_base_ff; //트리거가 와서 시작될때 주어진 값으로 초기화 됨.
+
+//cmd_start_pulse가 들어와서 command 패킷을 읽기 시작하면 처음에는 반드시 256개의 오브젝트 행렬 패킷이 들어옴.
+//이것들은 64비트 beat단위로 빠르게 읽고, 이후의 나오는 1word짜리 패킷들은 32비트 단위로 쪼개서 읽는 방식으로 구현할 예정임.
+reg [15:0] obj_M_tem_array[8:0]; //M은 3개의 64비트 beat이 도착해야 완성됨. 최소 3클럭 소요, {M22, M21, M20, M12, M11, M10, M02, M01, M00}
+reg obj_M_tem_vld_ff;
+reg [31:0] obj_T_tem_array[2:0]; //T는 2개의 64비트 beat이 도착해야 완성됨. 최소 2클럭 소요, {T_z, T_y, T_x}
+reg obj_T_tem_vld_ff;
+reg [17:0] obj_texture_id_tem_ff;
+reg obj_texture_id_tem_vld_ff;
+reg [3:0] obj_T_log2_tem_ff;
+reg obj_T_log2_tem_vld_ff;
+
+reg [7:0] obj_wr_num_ff; //쓰기 직전에 고정해 두는 오브젝트 번호 (0 ~ 255), obj_packet_num_cnt_ff의 이전클럭 값을 가진다고 생각하면 됨.
+//obj_packet_num_cnt_ff는 r_hs_comb가 발생하면 바로 증가하는데, 이러면 다음클럭에 bram 쓰기 제어신호에서 주소계산때 obj_wr_num_ff를 넣으면 됨.
+reg [2:0] obj_packet_beat_cnt_ff; //0 ~ 4값을 가지고 R채널에 들어오는 데이터가 패킷의 몇번째 64비트 beat인가를 나타냄.
+reg [7:0] obj_packet_num_cnt_ff; //0 ~ 255의 값을 가지고, 총 256개의 들어오는 오브젝트 패킷 개수를 카운팅 함.
+reg obj_buffer_wr0_timing_ff; //OBJ BRAM에 쓰기신호를 줄 타이밍에 1클럭 펄스를 발생시킴. obj_bramx_sel_comb == 0에 해당되는 데이터를 쓰게됨.
+reg obj_buffer_wr1_timing_ff; //OBJ BRAM에 쓰기신호를 줄 타이밍에 1클럭 펄스를 발생시킴. obj_bramx_sel_comb == 1에 해당되는 데이터를 쓰게됨.
+
+
+reg obj_bram0_sel_comb; //0이면 obj_bram0_offset0_comb, 1이면 obj_bram0_offset1_comb
+reg obj_bram1_sel_comb; //0이면 obj_bram1_offset0_comb, 1이면 obj_bram1_offset1_comb
+
+wire [71:0] obj_bram0_offset1_comb = {obj_M_tem_array[8][7:0], obj_M_tem_array[6], obj_M_tem_array[2], obj_M_tem_array[1], obj_M_tem_array[0]};
+wire [71:0] obj_bram0_offset0_comb = {4'b0, obj_T_log2_tem_ff[3:0], obj_T_tem_array[1], obj_T_tem_array[0]};
+wire [71:0] obj_bram1_offset1_comb = {obj_M_tem_array[8][15:8], obj_M_tem_array[7], obj_M_tem_array[5], obj_M_tem_array[4], obj_M_tem_array[3]};
+wire [71:0] obj_bram1_offset0_comb = {22'b0, obj_texture_id_tem_ff[17:0], obj_T_tem_array[2]};
+
+reg [63:0] cmd_tem64_ff; //R채널에서 들어오는 64비트 Command 데이터를 일시적으로 저장함. 파이프라인 레지스터 느낌? cmd_bram_din_a에 바로 연결됨.
+reg cmd_tem64_vld_ff;
+
+//일단 command를 1KiB씩 burst로 읽어올 예정(64비트씩 128번), 그리고 cmd버퍼는 BRAM 1개고 4KiB이므로 4번의 버스트를 담아올 수 있음.
+//obj버퍼는 BRAM 2개고 최대 256개의 오브젝트 패킷을 저장함. 오브젝트 등록 패킷 하나당 5beat이기 떄문에 총 256 * 5 beat이고, 128beat씩 버스트로 읽어오기 떄문에
+//처음의 10번의 burst는 obj버퍼에 저장하고 이후의 데이터들은 cmd버퍼에 저장하는식으로 단순화하면 됨.
+reg [3:0] ar_counter_ff; //처음 10번의 AR채널 요청 카운팅.
+reg ar_obj_flag_ff; //오브젝트 테이블 전부 등록 완료시 1로 설정됨. 
+
+reg [31:0] ar_next_addr_ff;   // 다음 AR 요청 주소 (1KiB씩 증가)
+reg [2:0]  cmd_space_cnt_ff;  // 남은 예약 가능 1KiB 블럭 수 (0 ~ 4). 처음에 4로 초기화하고
+//AR채널 handshake완료시 -1 감소, cmd_buffer_rd_ptr_ff가 증가하면 +1 증가임. 그리고 cmd_space_cnt_ff != 0 일떄 AR채널 요청이 일어남.
+
+reg find_frame_end_packet_comb; //R채널에서 FrameEnd 패킷을 opcode 통해서 검출하면 즉시 ar_state FSM으로 전달함. 펄스면 안되고 계속 1을 유지해야 함.
+//진행중인 AR 채널 헨드쉐이크가 끝난 후에 AR_DRAIN로 가야하기 떄문. 
+//FrameEnd 패킷이 나오면 find_frame_end_packet_comb만 1로 ar_state에게 보내고, R 쪽은 현재 받고 있던 그 1KiB(128 beat) 버스트를 axi_r_last까지 마저 채워 wr_ptr을 +1 한 뒤 R_DRAIN으로 넘어가야 함!!!
+reg find_cmd_buffer_rd_ptr_plus_comb; //커멘드 버퍼의 읽기 포인터가 1 증가하는 순간을 포착해 1이 되는 신호. 한클럭 늦어도 상관없음. 
+
+//cmd 버퍼는 4KiB의 BRAM을 1KiB씩 4등분하고, 각각의 1KiB블록이 모두 소진되면 AR채널로 요청을 하는 방식으로 단순화 할 생각임.
+reg [2:0] cmd_buffer_wr_ptr_ff; //[1:0] 부분이 1KiB 크기의 4개의 블럭중 하나를 가르킴.
+reg [2:0] cmd_buffer_rd_ptr_ff;
+reg [6:0] cmd_buffer_wr_counter128_ff; //128개의 beat가 오면 하나씩 증가시키면서 cmd buffer에 저장함.
+reg [6:0] cmd_buffer_rd_counter128_ff; //128개의 beat를 외부에서 읽을때마다 하나씩 증가시킴.
+wire cmd_buffer_empty = (cmd_buffer_rd_ptr_ff == cmd_buffer_wr_ptr_ff); //1: 버퍼가 비어있음, 0: 버퍼가 비어있지 않음
+wire cmd_buffer_full  = (cmd_buffer_rd_ptr_ff[2] != cmd_buffer_wr_ptr_ff[2]) && (cmd_buffer_rd_ptr_ff[1:0] == cmd_buffer_wr_ptr_ff[1:0]); //1: 버퍼가 가득 참, 0: 버퍼가 가득 차있지 않음.
+wire [2:0] cmd_buffer_used_cnt = cmd_buffer_wr_ptr_ff - cmd_buffer_rd_ptr_ff; //사용된 블럭 개수 0 ~ 4, 4이면 cmd_buffer_full이 1임.
+
+
+wire ar_hs_comb = axi_ar_valid && axi_ar_ready;
+wire r_hs_comb = axi_r_valid && axi_r_ready;
+
+reg [4:0] inflight_burst_cnt_ff; // 0 ~ 14(OBJ 10개, CMD 4개) 현재 AR채널이 요청했고 아직 도착하지 않은 burst 개수를 나타냄.
+//AR채널 handshake완료시 +1 증가, R채널에서 axi_r_last && axi_r_valid && axi_r_ready로 버스트 수신 완료시 -1 감소함. 이 값이 0이 될때까지 R_DRAIN에서 axi_r_ready를 올리고 대기함.
+wire drain_done_comb = !axi_ar_valid && (inflight_burst_cnt_ff == 5'd0) && (ar_state_ff == AR_DRAIN) && (r_state_ff  == R_DRAIN);
+
+
+//BRAM 모듈 인터페이스, 2클럭 고정지연 ----------------------------------------------
+reg obj_bram0_wen_a; 
+reg [8:0] obj_bram0_ad_a;
+wire [71:0] obj_bram0_din_a = (obj_bram0_sel_comb == 0) ? obj_bram0_offset0_comb : obj_bram0_offset1_comb;
+
+reg obj_bram0_ren_b;
+reg [8:0] obj_bram0_ad_b;
+wire [71:0] obj_bram0_dout_b;
+
+
+reg obj_bram1_wen_a;
+reg [8:0] obj_bram1_ad_a;
+wire [71:0] obj_bram1_din_a = (obj_bram1_sel_comb == 0) ? obj_bram1_offset0_comb : obj_bram1_offset1_comb;
+
+reg obj_bram1_ren_b;
+reg [8:0] obj_bram1_ad_b;
+wire [71:0] obj_bram1_dout_b;
+
+
+reg cmd_bram_wen_a;
+wire [8:0] cmd_bram_ad_a = {cmd_buffer_wr_ptr_ff[1:0], cmd_buffer_wr_counter128_ff[6:0]};
+wire [63:0] cmd_bram_din_a = cmd_tem64_ff;
+
+reg cmd_bram_ren_b;
+wire [8:0] cmd_bram_ad_b = {cmd_buffer_rd_ptr_ff[1:0], cmd_buffer_rd_counter128_ff[6:0]};
+wire [63:0] cmd_bram_dout_b;
+//---------------------------------------------------------------------------------
+
+always @(posedge clk) begin
+    if (reset) begin
+        inflight_burst_cnt_ff <= 5'd0;
+    end else begin
+        case ({ar_hs_comb, (r_hs_comb && axi_r_last)})
+            2'b10:   inflight_burst_cnt_ff <= inflight_burst_cnt_ff + 5'd1;
+            2'b01:   inflight_burst_cnt_ff <= inflight_burst_cnt_ff - 5'd1;
+            default: inflight_burst_cnt_ff <= inflight_burst_cnt_ff; // 00, 11은 유지
+        endcase
+    end
+end
+
+always @(*) begin
+    next_ar_state_comb = ar_state_ff;
+    next_r_state_comb = r_state_ff;
+
+    //BRAM 쓰기 관련 제어신호들 -----------
+    obj_bram0_wen_a = 0; //읽기포트 들은 Consumer 인터페이스 로직에서 할당함.
+    obj_bram0_ad_a[8:0] = 0;
+    obj_bram0_sel_comb = 0;
+
+    obj_bram1_wen_a = 0;
+    obj_bram1_ad_a[8:0] = 0;
+    obj_bram1_sel_comb = 0;
+
+    cmd_bram_wen_a = 0;
+    //------------------------------------
+
+    if(obj_buffer_wr0_timing_ff && obj_T_log2_tem_vld_ff && obj_texture_id_tem_vld_ff && obj_T_tem_vld_ff) begin //필요한 데이터들이 다 vld가 1로 유효해진 첫 클럭에 BRAM쓰기 신호 출력
+        obj_bram0_wen_a = 1;
+        obj_bram0_ad_a[8:0] = {obj_wr_num_ff, 1'b0};
+        obj_bram0_sel_comb = 0;
+
+        obj_bram1_wen_a = 1;
+        obj_bram1_ad_a[8:0] = {obj_wr_num_ff, 1'b0};
+        obj_bram1_sel_comb = 0;
+    end
+
+    if(obj_buffer_wr1_timing_ff && obj_M_tem_vld_ff) begin ////필요한 데이터의 vld가 1로 유효해진 첫 클럭(obj_buffer_wr1_timing_ff)에 BRAM쓰기 신호 출력
+        obj_bram0_wen_a = 1;
+        obj_bram0_ad_a[8:0] = {obj_wr_num_ff, 1'b1};
+        obj_bram0_sel_comb = 1;
+
+        obj_bram1_wen_a = 1;
+        obj_bram1_ad_a[8:0] = {obj_wr_num_ff, 1'b1};
+        obj_bram1_sel_comb = 1;
+    end
+
+    case(ar_state_ff) 
+        IDLE: begin
+            if(cmd_start_pulse) begin //시작 펄스를 포착하면 OJB_AR_REQ로 이동
+                next_ar_state_comb = OBJ_AR_REQ;
+            end
+            else begin
+                next_ar_state_comb = IDLE;
+            end
+        end
+        OBJ_AR_REQ: begin //총 10번의 128 beat burst를 요청함. (256개의 오브젝트 패킷)
+            if((ar_counter_ff == 10) && ar_obj_flag_ff) begin
+                next_ar_state_comb = CMD_AR_REQ;
+            end
+            else begin
+                next_ar_state_comb = OBJ_AR_REQ;
+            end
+        end
+        CMD_AR_REQ: begin //이후 CMD FIFO 상황을 보고 AR채널로 command 데이터 패킷을 요청함.
+            if(find_frame_end_packet_comb && (axi_ar_valid == 0)) begin
+                next_ar_state_comb = AR_DRAIN;
+            end
+            else begin
+                next_ar_state_comb = CMD_AR_REQ;
+            end
+        end
+        AR_DRAIN: begin //R채널이 FrameEnd packet 이후의 burst데이터들을 모두 받아내서 더이상 데이터가 오지 않을때까지 대기후 IDLE로 이동함.
+            if(drain_done_comb) begin
+                next_ar_state_comb = IDLE;
+            end
+            else begin
+                next_ar_state_comb = AR_DRAIN;
+            end
+        end
+        default:  begin
+            next_ar_state_comb = ar_state_ff;
+        end
+    endcase
+
+
+    case(r_state_ff) 
+        IDLE: begin
+            if(cmd_start_pulse) begin //시작 펄스를 포착하면 OBJ_PACKET_PUSH로 이동.
+                next_r_state_comb = OBJ_PACKET_PUSH;
+            end
+            else begin
+                next_r_state_comb = IDLE;
+            end
+        end
+        OBJ_PACKET_PUSH: begin
+            if(obj_packet_num_cnt_ff == 255 && (obj_packet_beat_cnt_ff == 4) && r_hs_comb) begin
+                next_r_state_comb = CMD_PACKET_PUSH; 
+            end
+            else begin
+                next_r_state_comb = OBJ_PACKET_PUSH;
+            end
+        end
+        CMD_PACKET_PUSH: begin
+
+        end
+        R_DRAIN: begin
+            if(drain_done_comb) begin
+                next_r_state_comb = IDLE;
+            end
+            else begin
+                next_r_state_comb = R_DRAIN;
+            end
+        end
+        default:  begin
+        end
+    endcase
+end
+
+always @(posedge clk) begin //ar_state FSM
+    if(reset) begin
+        cmd_base_ff      <= 32'd0;
+        ar_next_addr_ff  <= 32'd0;
+        ar_counter_ff    <= 4'd0;
+        ar_obj_flag_ff   <= 1'b0;
+        cmd_space_cnt_ff <= 3'd4; //4로 초기화임.
+
+        axi_ar_burst     <= 2'd1;   // INCR
+        axi_ar_len       <= 8'd127; // 128 beats
+        axi_ar_size      <= 3'd3;   // 8 bytes/beat
+        axi_ar_valid     <= 1'b0;
+        axi_ar_addr      <= 32'd0;
+    end
+    else begin
+        axi_ar_burst <= 1; //여기 값들은 그냥 고정할 예정. axi_ar_valid와 axi_ar_addr만 제어할거임.
+        axi_ar_len <= 127;
+        axi_ar_size <= 3;
+
+        if(cmd_start_pulse && (ar_state_ff == IDLE)) begin //ar_state_ff가 OBJ_AR_REQ로 넘어가는 순간.
+            cmd_space_cnt_ff <= 3'd4; //4로 초기화
+        end
+        else begin
+            case ({((ar_state_ff == CMD_AR_REQ) && ar_hs_comb), find_cmd_buffer_rd_ptr_plus_comb})
+                2'b10:   cmd_space_cnt_ff <= cmd_space_cnt_ff - 3'd1;
+                2'b01:   cmd_space_cnt_ff <= cmd_space_cnt_ff + 3'd1;
+                default: cmd_space_cnt_ff <= cmd_space_cnt_ff;
+            endcase
+        end
+
+        case(ar_state_ff)
+            IDLE: begin
+                axi_ar_valid <= 1'b0;
+                if (cmd_start_pulse) begin
+                    cmd_base_ff     <= reg_cmd_base;
+                    ar_next_addr_ff <= reg_cmd_base + 10240;
+                    ar_counter_ff   <= 4'd0;
+                    ar_obj_flag_ff  <= 1'b0;
+                end
+            end
+            OBJ_AR_REQ: begin
+                axi_ar_addr[31:0] <= cmd_base_ff + {18'b0, ar_counter_ff[3:0], 10'b0}; //axi_ar_len가 127이기 때문에 한번에 1KiB씩 요청함.
+                if ((axi_ar_valid == 1) && (axi_ar_ready == 1)) begin
+                    // 핸드셰이크 완료 -> 다음 클록에 valid를 내리고 카운터 증가
+                    axi_ar_valid  <= 1'b0;
+                    ar_counter_ff <= ar_counter_ff + 1'b1;
+                    ar_obj_flag_ff <= (ar_counter_ff == 9) ? 1 : 0; //10번째 주소까지 전달 완료되면 1로 설정함.
+                end
+                if ((axi_ar_valid == 1) && (axi_ar_ready == 0)) begin
+                    //axi_ar_ready가 올때까지 현재 값을 유지함.
+                    axi_ar_valid  <= axi_ar_valid;
+                end
+                if ((axi_ar_valid == 0)) begin
+                    // valid가 0인 1클록 뒤에, 이미 갱신된 ar_counter_ff로 새 주소 + valid 올림
+                    axi_ar_valid  <= (ar_counter_ff == 10) ? 1'b0 : 1'b1; //ar_counter_ff == 10 이면 ar_state는 CMD_AR_REQ로 이동함.
+                    ar_counter_ff <= (ar_counter_ff == 10) ? 0 : ar_counter_ff;
+                end
+            end
+            CMD_AR_REQ: begin
+                axi_ar_addr  <= ar_next_addr_ff;
+                if((axi_ar_valid == 1) && (axi_ar_ready == 1)) begin
+                    //handshake 완료 시 axi_ar_valid를 일단 내리고 ar_next_addr_ff를 업데이트 함.
+                    axi_ar_valid    <= 1'b0;
+                    ar_next_addr_ff <= ar_next_addr_ff + 32'd1024;
+                end
+                if((axi_ar_valid == 1) && (axi_ar_ready == 0)) begin
+                    //axi_ar_ready가 올때까지 현재 값을 유지함.
+                    axi_ar_valid  <= axi_ar_valid;
+                end
+                if((axi_ar_valid == 0)) begin
+                    if ((cmd_space_cnt_ff != 3'd0) && !find_frame_end_packet_comb) begin 
+                        axi_ar_valid <= 1'b1;
+                    end
+                    else begin
+                        axi_ar_valid <= 1'b0;
+                    end
+                end
+            end
+            AR_DRAIN: begin
+            end
+            default: begin
+            end
+        endcase
+    end
+end
+
+always @(posedge clk) begin //r_state FSM
+    if(reset) begin
+        axi_r_ready <= 0; 
+
+        obj_packet_beat_cnt_ff <= 0;
+        obj_packet_num_cnt_ff <= 0;
+        obj_buffer_wr0_timing_ff <= 0;
+        obj_buffer_wr1_timing_ff <= 0;
+
+        cmd_tem64_ff <= 0;
+        cmd_tem64_vld_ff <= 0;
+        obj_M_tem_array[0] <= 0;
+        obj_M_tem_array[1] <= 0;
+        obj_M_tem_array[2] <= 0;
+        obj_M_tem_array[3] <= 0;
+        obj_M_tem_array[4] <= 0;
+        obj_M_tem_array[5] <= 0;
+        obj_M_tem_array[6] <= 0;
+        obj_M_tem_array[7] <= 0;
+        obj_M_tem_array[8] <= 0;
+        obj_M_tem_vld_ff <= 0;
+        obj_T_tem_array[0] <= 0;
+        obj_T_tem_array[1] <= 0;
+        obj_T_tem_array[2] <= 0;
+        obj_T_tem_vld_ff <= 0;
+        obj_texture_id_tem_ff <= 0;
+        obj_texture_id_tem_vld_ff <= 0;
+        obj_T_log2_tem_ff <= 0;
+        obj_T_log2_tem_vld_ff <= 0;
+
+        //cmd_buffer_rd_ptr_ff <= 0;
+        cmd_buffer_wr_ptr_ff <= 0;
+        //cmd_buffer_rd_counter128_ff <= 0;
+        cmd_buffer_wr_counter128_ff <= 0;
+        
+        obj_wr_num_ff <= 0; //쓰기 직전에 고정해 두는 오브젝트 번호 (0 ~ 255)
+    end
+    else begin
+        obj_buffer_wr0_timing_ff <= 1'b0; //기본 0으로 설정해 1클럭 펄스 보장.
+        obj_buffer_wr1_timing_ff <= 1'b0;
+        case(r_state_ff)
+            IDLE: begin
+                if(cmd_start_pulse) begin
+                    axi_r_ready <= 1; 
+
+                    obj_packet_beat_cnt_ff <= 0;
+                    obj_packet_num_cnt_ff <= 0;
+                    obj_buffer_wr0_timing_ff <= 0;
+                    obj_buffer_wr1_timing_ff <= 0;
+
+                    cmd_tem64_vld_ff <= 0; //데이터 레지스터는 초기화하지 않고 vld만 초기화 해줌.
+                    obj_M_tem_vld_ff <= 0;
+                    obj_T_tem_vld_ff <= 0;
+                    obj_texture_id_tem_vld_ff <= 0;
+                    obj_T_log2_tem_vld_ff <= 0;
+
+                    //cmd_buffer_rd_ptr_ff <= 0; //FIFO 읽기 포인터는 여기서 초기화하지 않고, Consumer 인터페이스 쪽에서 사용할 예정.
+                    cmd_buffer_wr_ptr_ff <= 0;
+                    //cmd_buffer_rd_counter128_ff <= 0;
+                    cmd_buffer_wr_counter128_ff <= 0;
+
+                    obj_wr_num_ff <= 0; //쓰기 직전에 고정해 두는 오브젝트 번호 (0 ~ 255)
+                end
+            end
+            OBJ_PACKET_PUSH: begin
+                axi_r_ready <= 1'b1;
+
+                if (r_hs_comb) begin
+                    obj_M_tem_array[0] <= (obj_packet_beat_cnt_ff == 2) ? axi_r_data[15:0]  : obj_M_tem_array[0];        // M00 (W4)
+                    obj_M_tem_array[1] <= (obj_packet_beat_cnt_ff == 2) ? axi_r_data[47:32] : obj_M_tem_array[1];        // M01 (W5)
+                    obj_M_tem_array[2] <= (obj_packet_beat_cnt_ff == 2) ? axi_r_data[63:48] : obj_M_tem_array[2];        // M02 (W5)
+                    obj_M_tem_array[3] <= (obj_packet_beat_cnt_ff == 3) ? axi_r_data[15:0]  : obj_M_tem_array[3];        // M10 (W6)
+                    obj_M_tem_array[4] <= (obj_packet_beat_cnt_ff == 3) ? axi_r_data[31:16] : obj_M_tem_array[4];        // M11 (W6)
+                    obj_M_tem_array[5] <= (obj_packet_beat_cnt_ff == 3) ? axi_r_data[47:32] : obj_M_tem_array[5];        // M12 (W7)
+                    obj_M_tem_array[6] <= (obj_packet_beat_cnt_ff == 3) ? axi_r_data[63:48] : obj_M_tem_array[6];        // M20 (W7)
+                    obj_M_tem_array[7] <= (obj_packet_beat_cnt_ff == 4) ? axi_r_data[15:0]  : obj_M_tem_array[7];        // M21 (W8)
+                    obj_M_tem_array[8] <= (obj_packet_beat_cnt_ff == 4) ? axi_r_data[31:16] : obj_M_tem_array[8];        // M22 (W8)
+                    obj_M_tem_vld_ff <= (obj_packet_beat_cnt_ff == 4) ? 1'b1 : obj_M_tem_vld_ff;
+
+                    obj_T_tem_array[0] <= (obj_packet_beat_cnt_ff == 0) ? axi_r_data[63:32] : obj_T_tem_array[0];        // T_x (W1)
+                    obj_T_tem_array[1] <= (obj_packet_beat_cnt_ff == 1) ? axi_r_data[31:0]  : obj_T_tem_array[1];        // T_y (W2)
+                    obj_T_tem_array[2] <= (obj_packet_beat_cnt_ff == 1) ? axi_r_data[63:32] : obj_T_tem_array[2];        // T_z (W3)
+                    obj_T_tem_vld_ff <= (obj_packet_beat_cnt_ff == 1) ? 1'b1 : obj_T_tem_vld_ff;
+
+                    obj_texture_id_tem_ff     <= (obj_packet_beat_cnt_ff == 0) ? axi_r_data[25:8] : obj_texture_id_tem_ff;     
+                    obj_texture_id_tem_vld_ff <= (obj_packet_beat_cnt_ff == 0) ? 1'b1 : obj_texture_id_tem_vld_ff;
+
+                    obj_T_log2_tem_ff <= (obj_packet_beat_cnt_ff == 0) ? axi_r_data[29:26] : obj_T_log2_tem_ff;        
+                    obj_T_log2_tem_vld_ff <= (obj_packet_beat_cnt_ff == 0) ? 1'b1 : obj_T_log2_tem_vld_ff;
+
+                    obj_packet_beat_cnt_ff <= (obj_packet_beat_cnt_ff == 4) ? 3'd0 : obj_packet_beat_cnt_ff + 3'd1; //0 ~ 4까지 증가후 0으로 초기화.
+                    //오브젝트 패킷 하나당 5beat이므로 5번째 데이터가 도착할 때마다 obj_packet_num_cnt_ff를 1씩 증가시킴.
+                    obj_packet_num_cnt_ff <= (obj_packet_beat_cnt_ff == 4) ? obj_packet_num_cnt_ff + 8'd1 : obj_packet_num_cnt_ff; 
+
+                    if (obj_packet_beat_cnt_ff == 3'd1) begin
+                        obj_buffer_wr0_timing_ff <= 1'b1; //1클럭 펄스
+                        obj_wr_num_ff            <= obj_packet_num_cnt_ff;
+                    end
+                    if (obj_packet_beat_cnt_ff == 3'd4) begin
+                        obj_buffer_wr1_timing_ff <= 1'b1; //1클럭 펄스
+                        obj_wr_num_ff            <= obj_packet_num_cnt_ff; // +1 전의 현재 번호 저장
+                    end
+                end
+            end
+            CMD_PACKET_PUSH: begin
+            end
+            R_DRAIN: begin
+                if(drain_done_comb) begin
+                    axi_r_ready <= 0;
+                end
+                else begin
+                    axi_r_ready <= 1;
+                end
+            end
+            default: begin
+                axi_r_ready <= 1'b0;
+            end
+        endcase
+    end
+end
+
+always @(posedge clk) begin 
+    if(reset) begin
+        ar_state_ff <= IDLE;
+        r_state_ff <= IDLE;
+    end
+    else begin
+        ar_state_ff <= next_ar_state_comb;
+        r_state_ff <= next_r_state_comb;
+    end
+end
+
 generic_bram #(
     .DATA_DEPTH(512),                    // 72 * 512 BRAM 사용.
     .DATA_WIDTH(72),                      // 18비트 데이터 폭
@@ -90,7 +536,7 @@ generic_bram #(
 
 generic_bram #(
     .DATA_DEPTH(512),                    // 72 * 512 BRAM 사용.
-    .DATA_WIDTH(72),                      // 18비트 데이터 폭
+    .DATA_WIDTH(72),                      // 72비트 데이터 폭
     .BYTE_WIDTH(9),                       // 바이트 분할 단위
     .RAM_MODE("SIMPLE_DUAL"),             // SIMPLE_DUAL 포트 사용. 
     .WRITE_MODE("NO_CHANGE"),             // 저전력 / 고속 권장 모드
@@ -121,7 +567,7 @@ generic_bram #(
 
 generic_bram #(
     .DATA_DEPTH(512),                    // 64 * 512 BRAM 사용.
-    .DATA_WIDTH(64),                      // 18비트 데이터 폭
+    .DATA_WIDTH(64),                      // 64비트 데이터 폭
     .BYTE_WIDTH(8),                       // 바이트 분할 단위
     .RAM_MODE("SIMPLE_DUAL"),             // SIMPLE_DUAL 포트 사용. 
     .WRITE_MODE("NO_CHANGE"),             // 저전력 / 고속 권장 모드
@@ -149,125 +595,6 @@ generic_bram #(
     .din_b       (64'b0), //사용하지 않음.
     .dout_b      (cmd_bram_dout_b)                         
 );
-
-//BRAM 인터페이스, 2클럭 고정지연 ----------------------------------------------
-reg obj_bram0_wen_a;
-reg [8:0] obj_bram0_ad_a;
-wire [71:0] obj_bram0_din_a = (obj_bram0_sel_comb == 0) ? obj_bram0_offset0_comb : obj_bram0_offset1_comb;
-
-reg obj_bram0_ren_b;
-reg [8:0] obj_bram0_ad_b;
-wire [71:0] obj_bram0_dout_b;
-
-
-reg obj_bram1_wen_a;
-reg [8:0] obj_bram1_ad_a;
-wire [71:0] obj_bram1_din_a = (obj_bram1_sel_comb == 0) ? obj_bram1_offset0_comb : obj_bram1_offset1_comb;;
-
-reg obj_bram1_ren_b;
-reg [8:0] obj_bram1_ad_b;
-wire [71:0] obj_bram1_dout_b;
-
-
-reg cmd_bram_wen_a;
-wire [8:0] cmd_bram_ad_a = {cmd_buffer_wr_ptr_ff[1:0], cmd_buffer_wr_counter128_ff[6:0]};
-wire [63:0] cmd_bram_din_a = cmd_tem64_ff;
-
-reg cmd_bram_ren_b;
-wire [8:0] cmd_bram_ad_b = {cmd_buffer_rd_ptr_ff[1:0], cmd_buffer_rd_counter128_ff[6:0]};
-wire [63:0] cmd_bram_dout_b;
-//--------------------------------------------------------------
-
-//OBJECT BRAM 정리. 
-//BRAM0
-//0번: [71:64]: M22[7:0], [63:48]: M20, [47:32]: M02, [31:16]: M01, [15:0]: M00
-//1번: [71:68]: reserved, [67:64]: T_log2(4비트), [63:32]: T_y, [31:0]: T_x
-//BRAM1
-//0번: [71:64]: M22[15:8], [63:48]: M21, [47:32]: M12, [31:16]: M11, [15:0]: M10
-//1번: [71:50]: reserved, [49:32]: Texture_id(18비트), [31:0]: T_z
-
-
-reg [31:0] cmd_base_ff;
-
-//cmd_start_pulse가 들어와서 command 패킷을 읽기 시작하면 처음에는 반드시 256개의 오브젝트 행렬 패킷이 들어옴.
-//이것들은 64비트 beat단위로 빠르게 읽고, 이후의 나오는 1word짜리 패킷들은 32비트 단위로 쪼개서 읽는 방식으로 구현할 예정임.
-reg [15:0] obj_M_tem_array[8:0]; //M은 3개의 64비트 beat이 도착해야 완성됨. 최소 3클럭 소요, {M22, M21, M20, M12, M11, M10, M02, M01, M00}
-reg obj_M_tem_vld_ff;
-reg [31:0] obj_T_tem_array[2:0]; //T는 2개의 64비트 beat이 도착해야 완성됨. 최소 2클럭 소요, {T_z, T_y, T_x}
-reg obj_T_tem_vld_ff;
-reg [17:0] obj_texture_id_tem_ff;
-reg obj_texture_id_tem_vld_ff;
-reg [3:0] obj_T_log2_tem_ff;
-reg obj_T_log2_tem_vld_ff;
-
-wire obj_bram0_sel_comb; //0이면 obj_bram0_offset0_comb, 1이면 obj_bram0_offset1_comb
-wire obj_bram1_sel_comb; //0이면 obj_bram1_offset0_comb, 1이면 obj_bram1_offset1_comb
-
-wire [71:0] obj_bram0_offset0_comb = {obj_M_tem_array[8][7:0], obj_M_tem_array[6], obj_M_tem_array[2], obj_M_tem_array[1], obj_M_tem_array[0]};
-wire [71:0] obj_bram0_offset1_comb = {4'b0, obj_T_log2_tem_ff[3:0], obj_T_tem_array[1], obj_T_tem_array[0]};
-wire [71:0] obj_bram1_offset0_comb = {obj_M_tem_array[8][15:8], obj_M_tem_array[7], obj_M_tem_array[5], obj_M_tem_array[4], obj_M_tem_array[3]};
-wire [71:0] obj_bram1_offset1_comb = {22'b0, obj_texture_id_tem_ff[17:0], obj_T_tem_array[2]};
-
-reg [63:0] cmd_tem64_ff; //R채널에서 들어오는 64비트 Command 데이터를 일시적으로 저장함. 파이프라인 레지스터 느낌? cmd_bram_din_a에 바로 연결됨.
-reg cmd_tem64_vld_ff;
-
-//일단 command를 1KiB씩 burst로 읽어올 예정(64비트씩 128번), 그리고 cmd버퍼는 BRAM 1개고 4KiB이므로 4번의 버스트를 담아올 수 있음.
-//obj버퍼는 BRAM 2개고 최대 256개의 오브젝트 패킷을 저장함. 오브젝트 등록 패킷 하나당 5beat이기 떄문에 총 256 * 5 beat이고, 128beat씩 버스트로 읽어오기 떄문에
-//처음의 10번의 burst는 obj버퍼에 저장하고 이후의 데이터들은 cmd버퍼에 저장하는식으로 단순화하면 됨.
-reg [3:0] ar_counter_ff; //처음 10번의 AR채널 요청 카운팅.
-reg ar_obj_flag_ff; //오브젝트 테이블 전부 등록 완료시 1로 설정됨. 
-
-//cmd 버퍼는 4KiB의 BRAM을 1KiB씩 4등분하고, 각각의 1KiB블록이 모두 소진되면 AR채널로 요청을 하는 방식으로 단순화 할 생각임.
-reg [2:0] cmd_buffer_wr_ptr_ff; //[1:0] 부분이 1KiB 크기의 4개의 블럭중 하나를 가르킴.
-reg [2:0] cmd_buffer_rd_ptr_ff;
-reg [6:0] cmd_buffer_wr_counter128_ff; //128개의 beat가 오면 하나씩 증가시키면서 cmd buffer에 저장함.
-reg [6:0] cmd_buffer_rd_counter128_ff; //128개의 beat를 외부에서 읽을때마다 하나씩 증가시킴.
-wire cmd_buffer_empty = (cmd_buffer_rd_ptr_ff == cmd_buffer_wr_ptr_ff); //1: 버퍼가 비어있음, 0: 버퍼가 비어있지 않음
-wire cmd_buffer_full  = (cmd_buffer_rd_ptr_ff[2] != cmd_buffer_wr_ptr_ff[2]) && (cmd_buffer_rd_ptr_ff[1:0] == cmd_buffer_wr_ptr_ff[1:0]); //1: 버퍼가 가득 참, 0: 버퍼가 가득 차있지 않음.
-
-reg [3:0] state_ff, next_state_comb;
-reg [3:0] ar_state_ff, next_ar_state_comb;
-reg [3:0] r_state_ff, next_r_state_comb;
-parameter IDLE = 0, START = 1;
-
-always @(*) begin
-    next_state_comb = state_ff;
-    case(state_ff) 
-        IDLE: begin
-            if(cmd_start_pulse) begin //시작 펄스를 포착하면 START로 이동.
-                next_state_comb = START;
-            end
-            else begin
-                next_state_comb = IDLE;
-            end
-        end
-        START: begin
-
-        end
-        default:  begin
-        end
-    endcase
-end
-
-always @(posedge clk) begin
-    if(reset) begin
-        cmd_base_ff <= 0;
-    end
-    else begin
-        if(cmd_start_pulse && (state_ff == IDLE)) begin
-            cmd_base_ff <= reg_cmd_base; //cmd_base_ff를 주어진 값으로 초기화 함.
-        end
-    end
-end
-
-always @(posedge clk) begin 
-    if(reset) begin
-        state_ff <= IDLE;
-    end
-    else begin
-        state_ff <= next_state_comb;
-    end
-end
 
 
 endmodule
