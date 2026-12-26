@@ -5,6 +5,11 @@ module HP_command_reader (
     input [31:0] reg_cmd_base, //GP_reg_file 모듈로부터 들어오는 DDR3 커멘드 버퍼 base
     input cmd_start_pulse, //GP_reg_file 모듈로 들어오는 start 펄스
 
+    //오브젝트 패킷이 정해진 규격을 만족하지 않아서 256번째 OBJ 패킷의 마지막 beat에서 axi_r_last가 켜지지 않았을때 1로 설정됨.
+    output reg obj_packet_size_error, 
+    //256개의 각각 10개의 word로 이루어진 오브젝트 패킷의 첫번쨰 word에서 [31:30](opcode)이 2'b00이 아니면 1로 설정됨.
+    output reg obj_packet_opcode_error, 
+
 
     // [AXI4 HP 포트 연결부] (Read Only, 나머지 쓰기 채널등은 사용하지 않음.)
     // AR (Address Read) 채널: DDR3에 주소를 던지는 채널
@@ -21,9 +26,11 @@ module HP_command_reader (
     input axi_r_valid,  // 데이터 유효함
     output reg axi_r_ready,  // 내가 데이터 받을 준비 됨 (Back-pressure 제어용)
 
-    //오브젝트 행렬, texture_id, 텍스쳐 해상도를 제공하는 인터페이스
+    //오브젝트 행렬, texture_id, 텍스쳐 해상도를 제공하는 인터페이스. 
+    output obj_RAM_rdy, //이 값이 1인걸 확인하고 obj_RAM_ena로 요청을 해야 함!! 안그러면 그냥 요청이 씹힘.
+
     input [7:0] obj_RAM_id, //0 ~ 255사이의 값으로 BRAM의 주소로 변환되어서 사용됨.
-    input obj_RAM_ena,
+    input obj_RAM_ena, //이 신호가 BRAM ena 신호라고 생각하면 됨. 두 클럭 연속으로 줘야 전체 오브젝트 패킷이 나옴. handshake가 아님!!!!!!!
     output reg [15:0] obj_RAM_M00, //obj_RAM_M가 두번째 클럭에 나오고, obj_RAM_T는 세번쨰 클럭에 나옴.(첫번째 클럭은 BRAM 레지스터 지연임.)
     output reg [15:0] obj_RAM_M01,
     output reg [15:0] obj_RAM_M02,
@@ -33,11 +40,11 @@ module HP_command_reader (
     output reg [15:0] obj_RAM_M20,
     output reg [15:0] obj_RAM_M21,
     output reg [15:0] obj_RAM_M22,
-    output reg obj_RAM_M_vld, //ena가 들어오고 두번째 클럭에 1로 설정됨.
-    output reg [31:0] obj_RAM_T_x, //obj_RAM_T_x는 두번쨰 클럭에 나옴. 
+    output reg obj_RAM_M_vld, //ena가 들어오고 세번째 클럭에 1로 설정됨.
+    output reg [31:0] obj_RAM_T_x, 
     output reg [31:0] obj_RAM_T_y,
     output reg [31:0] obj_RAM_T_z,
-    output reg obj_RAM_T_vld, //ena가 들어오고 세번째 클럭에 1로 설정됨.
+    output reg obj_RAM_T_vld, //ena가 들어오고 두번째 클럭에 1로 설정됨.
     output reg [17:0] obj_RAM_texture_id,
     output reg obj_RAM_texture_id_vld,
     output reg [3:0] obj_RAM_T_log2,
@@ -46,9 +53,9 @@ module HP_command_reader (
 
 
     // Consumer FIFO Interface, HP_submesh_reader 모듈에서 command를 빼갈 수 있는 인터페이스
-    output [31:0] c_cmd,
-    output c_FrameEnd,
-    output c_valid,
+    output reg [31:0] c_cmd,
+    output reg c_FrameEnd,
+    output reg c_valid,
     input c_ready,
 
     // 상태 플래그
@@ -56,10 +63,11 @@ module HP_command_reader (
     output reg fifo_full
 
 );
+assign obj_RAM_rdy = obj_buffer_all_vld_ff;
 
 parameter IDLE = 0;
 parameter OBJ_AR_REQ = 1, CMD_AR_REQ = 2, AR_DRAIN = 3;
-parameter OBJ_PACKET_PUSH = 1, CMD_PACKET_PUSH = 2, R_DRAIN = 3;
+parameter OBJ_PACKET_PUSH = 1, CMD_PACKET_PUSH = 2, R_DRAIN = 3, OBJ_PACKET_ERROR = 4;
 
 //OBJECT BRAM 정리. 
 //BRAM0
@@ -114,7 +122,7 @@ reg [31:0] ar_next_addr_ff;   // 다음 AR 요청 주소 (1KiB씩 증가)
 reg [2:0]  cmd_space_cnt_ff;  // 남은 예약 가능 1KiB 블럭 수 (0 ~ 4). 처음에 4로 초기화하고
 //AR채널 handshake완료시 -1 감소, cmd_buffer_rd_ptr_ff가 증가하면 +1 증가임. 그리고 cmd_space_cnt_ff != 0 일떄 AR채널 요청이 일어남.
 
-reg find_frame_end_packet_comb; //R채널에서 FrameEnd 패킷을 opcode 통해서 검출하면 즉시 ar_state FSM으로 전달함. 펄스면 안되고 계속 1을 유지해야 함.
+reg find_frame_end_packet_ff; //R채널에서 FrameEnd 패킷을 opcode 통해서 검출하면 즉시 ar_state FSM으로 전달함. 펄스면 안되고 계속 1을 유지해야 함.
 //진행중인 AR 채널 헨드쉐이크가 끝난 후에 AR_DRAIN로 가야하기 떄문. 
 //FrameEnd 패킷이 나오면 find_frame_end_packet_comb만 1로 ar_state에게 보내고, R 쪽은 현재 받고 있던 그 1KiB(128 beat) 버스트를 axi_r_last까지 마저 채워 wr_ptr을 +1 한 뒤 R_DRAIN으로 넘어가야 함!!!
 reg find_cmd_buffer_rd_ptr_plus_comb; //커멘드 버퍼의 읽기 포인터가 1 증가하는 순간을 포착해 1이 되는 신호. 한클럭 늦어도 상관없음. 
@@ -164,8 +172,113 @@ reg cmd_bram_ren_b;
 wire [8:0] cmd_bram_ad_b = {cmd_buffer_rd_ptr_ff[1:0], cmd_buffer_rd_counter128_ff[6:0]};
 wire [63:0] cmd_bram_dout_b;
 //---------------------------------------------------------------------------------
+//OBJECT BRAM 정리. 
+//BRAM0
+//0번: [71:68]: reserved, [67:64]: T_log2(4비트), [63:32]: T_y, [31:0]: T_x
+//1번: [71:64]: M22[7:0], [63:48]: M20, [47:32]: M02, [31:16]: M01, [15:0]: M00
+//BRAM1
+//0번: [71:50]: reserved, [49:32]: Texture_id(18비트), [31:0]: T_z
+//1번: [71:64]: M22[15:8], [63:48]: M21, [47:32]: M12, [31:16]: M11, [15:0]: M10
 
-always @(posedge clk) begin
+
+//오브젝트 버퍼에 유효한 값이 전부 차면 1로 설정됨. 처음에 cmd_start_pulse가 오면 0으로 초기화 됨. 
+//프레임 완성 후에도 1을 유지하다가 다음 cmd_start_pulse때 초기화되는 느낌으로
+reg obj_buffer_all_vld_ff;
+reg obj_buffer_offset_bit_ff;
+reg [1:0] obj_rd_vld_sr_ff; // 2비트 left 쉬프트 레지스터, BRAM 지연만큼 obj_bramx_ren_b를 지연시킴, [1] == 1이면 현재 dout_b가 유효
+reg [1:0] obj_rd_off_sr_ff; // 2비트 쉬프트 레지스터, [1]: 해당 읽기의 offset (0: T/tex/log2, 1: M)
+
+
+reg [1:0] cmd_buffer_rd_vld_sr_ff; //2비트 쉬프트 레지스터, BRAM 지연만큼 cmd_bram_ren_b를 지연시킴, [1] == 1이면 현재 dout_b가 유효 
+
+always @(posedge clk) begin 
+    if (reset) begin
+        obj_buffer_all_vld_ff    <= 1'b0;
+        obj_buffer_offset_bit_ff <= 1'b0;
+        obj_rd_vld_sr_ff         <= 2'b00;
+        obj_rd_off_sr_ff         <= 2'b00;
+    end
+    else if ((r_state_ff == IDLE) && cmd_start_pulse) begin
+        // 새 프레임 시작 시 초기화
+        obj_buffer_all_vld_ff    <= 1'b0;
+        obj_buffer_offset_bit_ff <= 1'b0;
+        obj_rd_vld_sr_ff         <= 2'b00;
+        obj_rd_off_sr_ff         <= 2'b00;
+    end
+    else if (obj_buffer_wr1_timing_ff && (obj_wr_num_ff == 8'd255) && (r_state_ff == CMD_PACKET_PUSH)) begin
+        // 255번 offset 1 쓰기 완료(all_vld 상승) 시 읽기 상태까지 함께 초기화
+        obj_buffer_all_vld_ff    <= 1'b1;
+        obj_buffer_offset_bit_ff <= 1'b0;
+        obj_rd_vld_sr_ff         <= 2'b00;
+        obj_rd_off_sr_ff         <= 2'b00;
+    end
+    else begin
+        // 두 BRAM 모두 읽기 활성화일 때만 토글 (그 외에는 0 복귀)
+        if (obj_bram0_ren_b && obj_bram1_ren_b) begin
+            obj_buffer_offset_bit_ff <= ~obj_buffer_offset_bit_ff;
+        end
+        else begin
+            obj_buffer_offset_bit_ff <= 1'b0;
+        end
+
+        // BRAM 2클럭 지연 추적 (regce_b = 1'b1이라 en_b와 무관하게 계속 시프트)
+        obj_rd_vld_sr_ff <= {obj_rd_vld_sr_ff[0], (obj_bram0_ren_b && obj_bram1_ren_b)};
+        obj_rd_off_sr_ff <= {obj_rd_off_sr_ff[0], obj_buffer_offset_bit_ff};
+    end
+end
+
+always @(*) begin // Object 버퍼 읽기
+    obj_bram0_ren_b     = (obj_buffer_all_vld_ff && obj_RAM_ena);
+    obj_bram0_ad_b[8:0] = {obj_RAM_id[7:0], obj_buffer_offset_bit_ff};
+    obj_bram1_ren_b     = (obj_buffer_all_vld_ff && obj_RAM_ena);
+    obj_bram1_ad_b[8:0] = {obj_RAM_id[7:0], obj_buffer_offset_bit_ff};
+
+    // 1번 주소 (M 행렬)
+    obj_RAM_M00   = obj_bram0_dout_b[15:0];
+    obj_RAM_M01   = obj_bram0_dout_b[31:16];
+    obj_RAM_M02   = obj_bram0_dout_b[47:32];
+    obj_RAM_M10   = obj_bram1_dout_b[15:0];
+    obj_RAM_M11   = obj_bram1_dout_b[31:16];
+    obj_RAM_M12   = obj_bram1_dout_b[47:32];
+    obj_RAM_M20   = obj_bram0_dout_b[63:48];
+    obj_RAM_M21   = obj_bram1_dout_b[63:48];
+    obj_RAM_M22   = {obj_bram1_dout_b[71:64], obj_bram0_dout_b[71:64]};
+    obj_RAM_M_vld = obj_rd_vld_sr_ff[1] && (obj_rd_off_sr_ff[1] == 1'b1);
+
+    // 0번 주소 (T, texture_id, T_log2)
+    obj_RAM_T_x            = obj_bram0_dout_b[31:0];
+    obj_RAM_T_y            = obj_bram0_dout_b[63:32];
+    obj_RAM_T_z            = obj_bram1_dout_b[31:0];
+    obj_RAM_T_vld          = obj_rd_vld_sr_ff[1] && (obj_rd_off_sr_ff[1] == 1'b0);
+
+    obj_RAM_texture_id     = obj_bram1_dout_b[49:32];
+    obj_RAM_texture_id_vld = obj_rd_vld_sr_ff[1] && (obj_rd_off_sr_ff[1] == 1'b0);
+
+    obj_RAM_T_log2         = obj_bram0_dout_b[67:64];
+    obj_RAM_T_log2_vld     = obj_rd_vld_sr_ff[1] && (obj_rd_off_sr_ff[1] == 1'b0);
+end
+
+always @(posedge clk) begin //Consumer 인터페이스
+    if(reset) begin
+        cmd_buffer_rd_counter128_ff <= 0;
+        cmd_buffer_rd_ptr_ff <= 0;
+    end
+    else if ((r_state_ff == IDLE) && cmd_start_pulse) begin
+        // 새 프레임 시작 시 초기화
+        cmd_buffer_rd_counter128_ff <= 0;
+        cmd_buffer_rd_ptr_ff <= 0;
+    end
+    else begin
+        
+    end
+end
+
+always @(*) begin
+    cmd_bram_ren_b = (!cmd_buffer_empty) ? 1: 0; //cmd_buffer가 비어있지 않으면 그냥 바로 bram 읽기요청을 함.
+    find_cmd_buffer_rd_ptr_plus_comb = 0; //기본값 0으로 설정.
+end
+
+always @(posedge clk) begin //inflight_burst_cnt_ff
     if (reset) begin
         inflight_burst_cnt_ff <= 5'd0;
     end else begin
@@ -177,7 +290,7 @@ always @(posedge clk) begin
     end
 end
 
-always @(*) begin
+always @(*) begin //r_state, ar_state next update, BRAM 쓰기신호 제어
     next_ar_state_comb = ar_state_ff;
     next_r_state_comb = r_state_ff;
 
@@ -231,7 +344,7 @@ always @(*) begin
             end
         end
         CMD_AR_REQ: begin //이후 CMD FIFO 상황을 보고 AR채널로 command 데이터 패킷을 요청함.
-            if(find_frame_end_packet_comb && (axi_ar_valid == 0)) begin
+            if(find_frame_end_packet_ff && (axi_ar_valid == 0)) begin
                 next_ar_state_comb = AR_DRAIN;
             end
             else begin
@@ -262,15 +375,36 @@ always @(*) begin
             end
         end
         OBJ_PACKET_PUSH: begin
-            if(obj_packet_num_cnt_ff == 255 && (obj_packet_beat_cnt_ff == 4) && r_hs_comb) begin
-                next_r_state_comb = CMD_PACKET_PUSH; 
+            if(r_hs_comb && (obj_packet_beat_cnt_ff == 0) && (axi_r_data[31:30] != 2'b00)) begin
+                next_r_state_comb = OBJ_PACKET_ERROR; //이러면 obj_packet_opcode_error 이므로 OBJ_PACKET_ERROR로 이동
+            end
+            else if(obj_packet_num_cnt_ff == 255 && (obj_packet_beat_cnt_ff == 4) && r_hs_comb) begin
+                if(axi_r_last) begin
+                    next_r_state_comb = CMD_PACKET_PUSH; //여기서 axi_r_last가 와야 함
+                end
+                else begin
+                    next_r_state_comb = OBJ_PACKET_ERROR; //이러면 obj_packet_size_error 이므로 OBJ_PACKET_ERROR로 이동
+                end
             end
             else begin
                 next_r_state_comb = OBJ_PACKET_PUSH;
             end
         end
         CMD_PACKET_PUSH: begin
+            if(cmd_tem64_vld_ff) begin
+                cmd_bram_wen_a = 1;
+            end
+            else begin
+                cmd_bram_wen_a = 0;
+            end
 
+            if(find_frame_end_packet_ff && (cmd_buffer_wr_counter128_ff == 127) && cmd_tem64_vld_ff) begin
+                //FrameEnd 패킷이 검출된 burst 블록에서 cmd_buffer_wr_ptr이 업데이트 되는 클럭에지떄 R_DRAIN으로 state를 바꿈.
+                next_r_state_comb = R_DRAIN;
+            end
+            else begin
+                next_r_state_comb = CMD_PACKET_PUSH;
+            end
         end
         R_DRAIN: begin
             if(drain_done_comb) begin
@@ -279,6 +413,9 @@ always @(*) begin
             else begin
                 next_r_state_comb = R_DRAIN;
             end
+        end
+        OBJ_PACKET_ERROR: begin
+            next_r_state_comb = OBJ_PACKET_ERROR; 
         end
         default:  begin
         end
@@ -355,7 +492,7 @@ always @(posedge clk) begin //ar_state FSM
                     axi_ar_valid  <= axi_ar_valid;
                 end
                 if((axi_ar_valid == 0)) begin
-                    if ((cmd_space_cnt_ff != 3'd0) && !find_frame_end_packet_comb) begin 
+                    if ((cmd_space_cnt_ff != 3'd0) && !find_frame_end_packet_ff) begin 
                         axi_ar_valid <= 1'b1;
                     end
                     else begin
@@ -374,6 +511,11 @@ end
 always @(posedge clk) begin //r_state FSM
     if(reset) begin
         axi_r_ready <= 0; 
+
+        obj_packet_size_error <= 0;
+        obj_packet_opcode_error <= 0;
+
+        find_frame_end_packet_ff <= 0;
 
         obj_packet_beat_cnt_ff <= 0;
         obj_packet_num_cnt_ff <= 0;
@@ -411,10 +553,16 @@ always @(posedge clk) begin //r_state FSM
     else begin
         obj_buffer_wr0_timing_ff <= 1'b0; //기본 0으로 설정해 1클럭 펄스 보장.
         obj_buffer_wr1_timing_ff <= 1'b0;
+
         case(r_state_ff)
             IDLE: begin
                 if(cmd_start_pulse) begin
                     axi_r_ready <= 1; 
+
+                    obj_packet_size_error <= 0;
+                    obj_packet_opcode_error <= 0;
+
+                    find_frame_end_packet_ff <= 0;
 
                     obj_packet_beat_cnt_ff <= 0;
                     obj_packet_num_cnt_ff <= 0;
@@ -439,6 +587,13 @@ always @(posedge clk) begin //r_state FSM
                 axi_r_ready <= 1'b1;
 
                 if (r_hs_comb) begin
+                    if((obj_packet_beat_cnt_ff == 0) && axi_r_data[31:30] != 2'b00) begin
+                        obj_packet_opcode_error <= 1; //동시에 r_state는 OBJ_PACKET_ERROR로 이동
+                    end
+                    if((obj_packet_num_cnt_ff == 255) && (obj_packet_beat_cnt_ff == 4) && r_hs_comb && !axi_r_last) begin
+                        obj_packet_size_error <= 1; //동시에 r_state는 OBJ_PACKET_ERROR로 이동
+                    end
+
                     obj_M_tem_array[0] <= (obj_packet_beat_cnt_ff == 2) ? axi_r_data[15:0]  : obj_M_tem_array[0];        // M00 (W4)
                     obj_M_tem_array[1] <= (obj_packet_beat_cnt_ff == 2) ? axi_r_data[47:32] : obj_M_tem_array[1];        // M01 (W5)
                     obj_M_tem_array[2] <= (obj_packet_beat_cnt_ff == 2) ? axi_r_data[63:48] : obj_M_tem_array[2];        // M02 (W5)
@@ -475,15 +630,38 @@ always @(posedge clk) begin //r_state FSM
                     end
                 end
             end
-            CMD_PACKET_PUSH: begin
+            CMD_PACKET_PUSH: begin 
+                //OBJ_PACKET_PUSH -> CMD_PACKET 으로 가는 클럭에지때 obj_packet_num_cnt_ff는 255->0(오버플로우),
+                //obj_packet_beat_cnt_ff도 4->0으로 설정됨. 그리고 axi_r_ready도 1로 유지되는 상황임.
+                //그리고 지금까지 128 beat burst 10번(10KiB)를 수신한 상황이고, 이제부터 새로운 128 beat burst의 첫 beat를 받아야 하는 시점임.
+
+                //r_state FSM에서는 fifo_full이나 이런걸 고려하지 않음. ar_state에서 알아서 fifo가 넘치지 않게 조절해줬어야 함.
+                axi_r_ready <= 1'b1;
+                
+                if(r_hs_comb) begin
+                    cmd_tem64_ff <= axi_r_data;
+                    cmd_tem64_vld_ff <= 1; //즉 cmd_tem64_vld_ff는 1클럭 펄스임. 그래서 연속으로 vld가 1이라면 다 다른 데이터라는 의미임.
+                    //한번 FrameEnd 패킷이 검출되면 즉시 find_frame_end_packet_ff을 1로 설정하고 이후의 데이터에 관계없이 1로 유지됨.
+                    find_frame_end_packet_ff <= ((axi_r_data[31:30] == 2'b11) || (axi_r_data[63:62] == 2'b11)) ? 1 : find_frame_end_packet_ff;
+                end
+                else begin
+                    cmd_tem64_vld_ff <= 0;
+                end
+
+                if(cmd_tem64_vld_ff) begin
+                    cmd_buffer_wr_counter128_ff[6:0] <= cmd_buffer_wr_counter128_ff[6:0] + 1; //자연스럽게 127 -> 0으로 오버플로우 됨.
+                    cmd_buffer_wr_ptr_ff <= (cmd_buffer_wr_counter128_ff == 127) ? cmd_buffer_wr_ptr_ff + 1 : cmd_buffer_wr_ptr_ff;
+                end
             end
             R_DRAIN: begin
                 if(drain_done_comb) begin
                     axi_r_ready <= 0;
                 end
                 else begin
-                    axi_r_ready <= 1;
+                    axi_r_ready <= 1; //계속 axi_r_ready를 1로 유지해서 AR채널에서 사전에 요청했던 모든 데이터를 다 받아줌.
                 end
+            end
+            OBJ_PACKET_ERROR: begin
             end
             default: begin
                 axi_r_ready <= 1'b0;
