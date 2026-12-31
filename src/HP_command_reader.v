@@ -31,7 +31,7 @@ module HP_command_reader (
 
     input [7:0] obj_RAM_id, //0 ~ 255사이의 값으로 BRAM의 주소로 변환되어서 사용됨.
     input obj_RAM_ena, //이 신호가 BRAM ena 신호라고 생각하면 됨. 두 클럭 연속으로 줘야 전체 오브젝트 패킷이 나옴. handshake가 아님!!!!!!!
-    output reg [15:0] obj_RAM_M00, //obj_RAM_M가 두번째 클럭에 나오고, obj_RAM_T는 세번쨰 클럭에 나옴.(첫번째 클럭은 BRAM 레지스터 지연임.)
+    output reg [15:0] obj_RAM_M00,
     output reg [15:0] obj_RAM_M01,
     output reg [15:0] obj_RAM_M02,
     output reg [15:0] obj_RAM_M10,
@@ -53,17 +53,22 @@ module HP_command_reader (
 
 
     // Consumer FIFO Interface, HP_submesh_reader 모듈에서 command를 빼갈 수 있는 인터페이스
-    output reg [31:0] c_cmd,
-    output reg c_FrameEnd,
-    output reg c_valid,
-    input c_ready,
+    output reg [63:0] cmd_FIFO_data, //64비트로 나오고 32비트짜리 명령어 2개가 한꺼번에 온다고 생각하면 됨.
+    output reg cmd_FIFO_FrameEnd,
+    output reg cmd_FIFO_vld,
+    input cmd_FIFO_r_ena, //꼭 cmd_FIFO_empty를 확인하고 요청해야 함!, 요청 후 2클럭뒤에 c_cmd가 나옴.(BRAM 지연)
+    //그리고 그냥 cmd_FIFO_r_ena <= !cmd_FIFO_empty;로 consumer가 작동해서 1클럭 동안 empty인데도 cmd_FIFO_r_ena를 줘도 알아서 BRAM읽기가 
+    //막혀서 cmd_FIFO_vld는 1로 나오지 않아서 동작에는 전혀 지장없음. 
 
     // 상태 플래그
-    output reg fifo_empty,
-    output reg fifo_full
+    output cmd_FIFO_empty,
+    output cmd_FIFO_full
 
 );
 assign obj_RAM_rdy = obj_buffer_all_vld_ff;
+
+assign cmd_FIFO_empty = cmd_buffer_empty;
+assign cmd_FIFO_full = cmd_buffer_full;
 
 parameter IDLE = 0;
 parameter OBJ_AR_REQ = 1, CMD_AR_REQ = 2, AR_DRAIN = 3;
@@ -190,6 +195,7 @@ reg [1:0] obj_rd_off_sr_ff; // 2비트 쉬프트 레지스터, [1]: 해당 읽�
 
 
 reg [1:0] cmd_buffer_rd_vld_sr_ff; //2비트 쉬프트 레지스터, BRAM 지연만큼 cmd_bram_ren_b를 지연시킴, [1] == 1이면 현재 dout_b가 유효 
+reg [6:0] cmd_buffer_rd_counter128_delay_ff; //cmd_buffer_rd_counter128_ff를 1클럭전값을 저장하는 플립플롭
 
 always @(posedge clk) begin 
     if (reset) begin
@@ -262,20 +268,37 @@ always @(posedge clk) begin //Consumer 인터페이스
     if(reset) begin
         cmd_buffer_rd_counter128_ff <= 0;
         cmd_buffer_rd_ptr_ff <= 0;
+
+        cmd_buffer_rd_vld_sr_ff[1:0] <= 0;
+
+        cmd_buffer_rd_counter128_delay_ff <= 0;
     end
     else if ((r_state_ff == IDLE) && cmd_start_pulse) begin
         // 새 프레임 시작 시 초기화
         cmd_buffer_rd_counter128_ff <= 0;
         cmd_buffer_rd_ptr_ff <= 0;
+
+        cmd_buffer_rd_vld_sr_ff[1:0] <= 0;
+
+        cmd_buffer_rd_counter128_delay_ff <= 0;
     end
     else begin
-        
+        cmd_buffer_rd_vld_sr_ff[1:0] <= {cmd_buffer_rd_vld_sr_ff[0], cmd_bram_ren_b};
+        if(cmd_bram_ren_b && !cmd_FIFO_empty) cmd_buffer_rd_counter128_ff <= cmd_buffer_rd_counter128_ff + 1;
+        if(cmd_buffer_rd_counter128_ff == 127 && cmd_bram_ren_b && !cmd_FIFO_empty) cmd_buffer_rd_ptr_ff <= cmd_buffer_rd_ptr_ff + 1; 
+
+        cmd_buffer_rd_counter128_delay_ff <= cmd_buffer_rd_counter128_ff;
+
     end
 end
 
 always @(*) begin
-    cmd_bram_ren_b = (!cmd_buffer_empty) ? 1: 0; //cmd_buffer가 비어있지 않으면 그냥 바로 bram 읽기요청을 함.
-    find_cmd_buffer_rd_ptr_plus_comb = 0; //기본값 0으로 설정.
+    cmd_bram_ren_b = cmd_FIFO_r_ena && !cmd_buffer_empty;
+    find_cmd_buffer_rd_ptr_plus_comb = ((cmd_buffer_rd_counter128_delay_ff == 127) && (cmd_buffer_rd_counter128_ff == 0)); 
+
+    cmd_FIFO_data[63:0] = cmd_bram_dout_b;
+    cmd_FIFO_FrameEnd = cmd_buffer_rd_vld_sr_ff[1] && ((cmd_bram_dout_b[63:62] == 2'b11) || (cmd_bram_dout_b[31:30] == 2'b11));
+    cmd_FIFO_vld = (cmd_buffer_rd_vld_sr_ff[1]);
 end
 
 always @(posedge clk) begin //inflight_burst_cnt_ff
