@@ -21,7 +21,7 @@ module vtx_stream_fifo#(
     input c_vtx_ready,
 
     // 상태 플래그
-    output reg fifo_empty,
+    output fifo_empty,
     output reg fifo_almost_full
 );
 /*
@@ -53,6 +53,8 @@ module vtx_stream_fifo#(
 */
 localparam int DATA_W = 49; //x(16b) + y(16b) + z(16b) + last(1b)
 localparam int ADDR_W = $clog2(DEPTH);
+
+assign fifo_empty = (fifo_rptr_ff == fifo_wptr_ff) && !c_vtx_valid;
 
 wire [DATA_W-1:0] disram_w_data = {p_vtx_last, p_vtx_z[15:0], p_vtx_y[15:0], p_vtx_x[15:0]};
 wire disram_w_ena = (p_vtx_valid && p_vtx_ready);
@@ -109,8 +111,7 @@ assign c_vtx_last = skid_m_data[48];
 always @(posedge clk) begin
     if(reset) begin
         //output reg들 다 초기화.
-        p_vtx_ready <= 1; //처음에 1로 초기화.
-        fifo_empty <= 1; //처음에 1로 초기화.
+        p_vtx_ready <= 0; //처음에 0으로 초기화.
         fifo_almost_full <= 0;
 
         fifo_rptr_ff <= 0;
@@ -120,7 +121,6 @@ always @(posedge clk) begin
         fifo_rptr_ff <= fifo_rptr_next_comb;
         fifo_wptr_ff <= fifo_wptr_next_comb;
 
-        fifo_empty <= (fifo_rptr_next_comb[ADDR_W:0] == fifo_wptr_next_comb[ADDR_W:0] ) && !c_vtx_valid; //skid 버퍼에 데이터가 있을수도 있으니 c_vtx_valid까지 확인함.
         fifo_almost_full <= (fifo_count >= (DEPTH - 2)); // DEPTH - 2 (14개 이상 차면 Almost Full)
 
         p_vtx_ready <= 1; //그냥 1로 유지함. 
